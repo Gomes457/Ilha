@@ -1,0 +1,5 @@
+/target
+/dist
+/backups
+/Ilha.exe
+*.log

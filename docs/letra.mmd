@@ -1,0 +1,23 @@
+flowchart TD
+  P[Player Spotify / Spotifast / navegador] -->|GSMTC a cada 700 ms| R[media.rs read: sessão, timeline e extrapolação de LastUpdatedTime]
+  R --> D{Sessão identificada como Spotify ou Spotifast e conta conectada?}
+  D -->|não| G[Usa estado e capa do GSMTC]
+  D -->|sim| A[Busca assíncrona GET /v1/me/player]
+  A -->|playback válido: nova consulta em 1 s| V{Snapshot recebido há no máximo 3 s?}
+  A -->|sem faixa ou resposta indisponível: nova consulta em 3 s| G
+  V -->|sim| S[API substitui faixa, artista, estado, posição, duração e capa]
+  V -->|não| G
+  G --> F[Estado e capa selecionados]
+  S --> F
+  F --> J{Diferença da posição vs estimativa < 1200 ms?}
+  J -->|sim| K[Mantém estimativa local]
+  J -->|não| N[Aceita posição nova - salto]
+  K --> M[MediaInfo compartilhado]
+  N --> M
+  M -->|position_now + 300 ms| I[index_at: linha atual idx]
+  I --> T[scroll_to = idx + user_scroll]
+  T --> Y[approach lyr_scroll k=0.14 por frame]
+  Y --> L[draw_lyric_lines: y = mid + d * line_h]
+  L --> W[DrawText Direct2D - snap vertical automático do texto]
+  W --> C[Superfície de composição com escala DPI 1.396]
+  C --> X((Tela))
