@@ -75,7 +75,7 @@ fn store_path() -> Option<PathBuf> {
 }
 
 /// DPAPI: only this Windows user can read the saved Client ID and refresh token.
-fn dpapi(data: &[u8], encrypt: bool) -> Option<Vec<u8>> {
+pub fn dpapi(data: &[u8], encrypt: bool) -> Option<Vec<u8>> {
     unsafe {
         let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
         let mut out = CRYPT_INTEGER_BLOB::default();
@@ -445,8 +445,19 @@ pub fn set_playing(playing: bool) -> Control {
 pub fn play_queued(index: usize, track_uri: &str, context: Option<&Context>) -> Control {
     match context {
         Some(c) if c.tracks.iter().any(|t| t.uri == track_uri) => play_in_context(&c.uri, track_uri),
-        _ => play_from_queue(index),
+        // Playlist still loading (or the API didn't say): try jumping inside what is playing before skipping.
+        _ => match playing_context() {
+            Some(uri) if play_in_context(&uri, track_uri) == Control::Ok => Control::Ok,
+            _ => play_from_queue(index),
+        },
     }
+}
+
+fn playing_context() -> Option<String> {
+    let token = access_token()?;
+    let (200, body) = http("https://api.spotify.com/v1/me/player", None, Some(&token)).ok()? else { return None };
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    v["context"]["uri"].as_str().map(str::to_string)
 }
 
 fn play_from_queue(index: usize) -> Control {

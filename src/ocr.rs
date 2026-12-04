@@ -145,7 +145,7 @@ fn read(px: Vec<u8>, w: i32, h: i32) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
-unsafe fn copy(text: &str) -> bool {
+pub unsafe fn copy(text: &str) -> bool {
     let w: Vec<u16> = text.encode_utf16().chain([0]).collect();
     if OpenClipboard(None).is_err() {
         return false;

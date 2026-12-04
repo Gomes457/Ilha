@@ -1,7 +1,7 @@
 #define Target GetEnv("CARGO_TARGET_DIR")
 [Setup]
 AppName=Ilha
-AppVersion=1.1
+AppVersion=1.2
 AppPublisher=Ilha
 DefaultDirName={localappdata}\Programs\Ilha
 DefaultGroupName=Ilha

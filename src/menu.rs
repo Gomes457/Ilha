@@ -17,6 +17,12 @@ pub const SPOTIFY_CONNECT: u32 = 10;
 pub const SPOTIFY_DISCONNECT: u32 = 11;
 pub const STARTUP: u32 = 12;
 pub const OCR: u32 = 13;
+pub const MIC: u32 = 14;
+pub const MIC_MUTE: u32 = 15;
+pub const MIC_GAIN: u32 = 16;
+const MIC_FILTERS: u32 = 17;
+/// "Filtros" submenu items: FILTER_BASE + index into mic::FILTERS.
+pub const FILTER_BASE: u32 = 30;
 const SEPARATOR: u32 = 101;
 
 // GDI colours are 0x00BBGGRR.
@@ -42,10 +48,20 @@ pub unsafe fn show(hwnd: HWND, spotify_on: bool) -> u32 {
     let info = MENUINFO { cbSize: size_of::<MENUINFO>() as u32, fMask: MIM_BACKGROUND, hbrBack: back, ..Default::default() };
     let _ = SetMenuInfo(menu, &info);
     let spotify = if spotify_on { SPOTIFY_DISCONNECT } else { SPOTIFY_CONNECT };
-    for id in [OCR, spotify, STARTUP, SEPARATOR, QUIT] {
-        let flags = if id == SEPARATOR { MF_OWNERDRAW | MF_DISABLED } else { MF_OWNERDRAW };
+    let filters = CreatePopupMenu().unwrap_or_default();
+    let _ = SetMenuInfo(filters, &info);
+    for i in 0..crate::mic::FILTERS.len() as u32 {
+        let id = FILTER_BASE + i;
+        let _ = AppendMenuW(filters, MF_OWNERDRAW, id as usize, PCWSTR(id as usize as *const u16));
+    }
+    for id in [OCR, MIC, MIC_MUTE, MIC_GAIN, MIC_FILTERS, spotify, STARTUP, SEPARATOR, QUIT] {
+        let (flags, item) = match id {
+            SEPARATOR => (MF_OWNERDRAW | MF_DISABLED, id as usize),
+            MIC_FILTERS => (MF_OWNERDRAW | MF_POPUP, filters.0 as usize),
+            _ => (MF_OWNERDRAW, id as usize),
+        };
         // Owner-drawn items carry their id as item data; the text pointer is not read.
-        let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(id as usize as *const u16));
+        let _ = AppendMenuW(menu, flags, item, PCWSTR(id as usize as *const u16));
     }
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -68,15 +84,23 @@ pub unsafe fn style_window(wp: WPARAM, lp: LPARAM) {
     let _ = DwmSetWindowAttribute(menu_wnd, DWMWA_BORDER_COLOR, &BORDER as *const _ as _, size_of::<COLORREF>() as u32);
 }
 
-fn label(id: u32) -> &'static str {
+fn label(id: u32) -> String {
+    if let Some(f) = id.checked_sub(FILTER_BASE).and_then(|i| crate::mic::FILTERS.get(i as usize)) {
+        return f.to_string();
+    }
     match id {
         SPOTIFY_CONNECT => "Conectar Spotify",
         SPOTIFY_DISCONNECT => "Desconectar Spotify",
         OCR => "Copiar texto da tela",
+        MIC => "Música no microfone",
+        MIC_MUTE => "Mutar mic na música",
+        MIC_GAIN => return format!("Volume no mic: {}%", crate::mic::GAIN.load(std::sync::atomic::Ordering::Relaxed)),
+        MIC_FILTERS => "Filtros",
         STARTUP => "Iniciar com o Windows",
         QUIT => "Sair",
         _ => "",
     }
+    .to_string()
 }
 
 /// WM_MEASUREITEM for the tray menu; false if the message is not for a menu.
@@ -87,7 +111,7 @@ pub unsafe fn measure(lp: LPARAM, scale: f32) -> bool {
     }
     let px = |v: f32| (v * scale).round() as u32;
     m.itemWidth = px(214.0);
-    m.itemHeight = if m.itemID == SEPARATOR { px(11.0) } else { px(40.0) };
+    m.itemHeight = if m.itemData as u32 == SEPARATOR { px(11.0) } else { px(40.0) };
     true
 }
 
@@ -147,6 +171,22 @@ unsafe fn draw_icon(hdc: HDC, id: u32, cx: i32, cy: i32, s: f32, on: bool) {
             let _ = MoveToEx(hdc, p(0.0, -0.4).x, p(0.0, -0.4).y, None);
             let _ = LineTo(hdc, p(0.0, 0.45).x, p(0.0, 0.45).y);
         }),
+        MIC | MIC_MUTE | MIC_GAIN | MIC_FILTERS => {
+            // A microphone: capsule, cradle and stand (struck through for "mute").
+            with_brush(hdc, c, || {
+                let _ = RoundRect(hdc, p(-0.32, 0.0).x, p(0.0, -0.95).y, p(0.32, 0.0).x, p(0.0, 0.2).y, (0.64 * s) as i32, (0.64 * s) as i32);
+            });
+            with_pen(hdc, (0.2 * s) as i32, c, || {
+                let r = RECT { left: p(-0.62, 0.0).x, top: p(0.0, -0.45).y, right: p(0.62, 0.0).x, bottom: p(0.0, 0.5).y };
+                let _ = Arc(hdc, r.left, r.top, r.right, r.bottom, p(-0.62, 0.0).x, p(0.0, 0.05).y, p(0.62, 0.0).x, p(0.0, 0.05).y);
+                let _ = MoveToEx(hdc, cx, p(0.0, 0.5).y, None);
+                let _ = LineTo(hdc, cx, p(0.0, 0.9).y);
+                if id == MIC_MUTE {
+                    let _ = MoveToEx(hdc, p(-0.8, -0.85).x, p(-0.8, -0.85).y, None);
+                    let _ = LineTo(hdc, p(0.8, 0.85).x, p(0.8, 0.85).y);
+                }
+            });
+        }
         QUIT => with_pen(hdc, (0.34 * s) as i32, c, || {
             let _ = MoveToEx(hdc, p(-0.6, -0.6).x, p(-0.6, -0.6).y, None);
             let _ = LineTo(hdc, p(0.6, 0.6).x, p(0.6, 0.6).y);
@@ -176,7 +216,7 @@ pub unsafe fn draw(lp: LPARAM, scale: f32) -> bool {
         return false;
     }
     let px = |v: f32| (v * scale).round() as i32;
-    let (hdc, rc, id) = (d.hDC, d.rcItem, d.itemID);
+    let (hdc, rc, id) = (d.hDC, d.rcItem, d.itemData as u32);
     let back = CreateSolidBrush(BG);
     FillRect(hdc, &rc, back);
     let _ = DeleteObject(back.into());
@@ -194,11 +234,20 @@ pub unsafe fn draw(lp: LPARAM, scale: f32) -> bool {
     let cy = (rc.top + rc.bottom) / 2;
     draw_icon(hdc, id, rc.left + px(28.0), cy, 8.0 * scale, selected);
     let f = font(px(14.0), 400, w!("GROBOLD"));
-    text(hdc, label(id), RECT { left: rc.left + px(48.0), ..rc }, f, TEXT);
+    text(hdc, &label(id), RECT { left: rc.left + px(48.0), ..rc }, f, TEXT);
     let _ = DeleteObject(f.into());
-    if id == STARTUP {
+    if id >= FILTER_BASE && id - FILTER_BASE == crate::mic::FILTER.load(std::sync::atomic::Ordering::Relaxed) {
+        // Dot on the chosen filter.
+        let k = px(10.0);
+        round_rect(hdc, RECT { left: rc.right - px(26.0), top: cy - k / 2, right: rc.right - px(26.0) + k, bottom: cy + k / 2 }, k, ORANGE);
+    }
+    if matches!(id, STARTUP | MIC | MIC_MUTE) {
         // Pill switch, orange when on.
-        let on = STATE.get().1;
+        let on = match id {
+            MIC => crate::mic::ENABLED.load(std::sync::atomic::Ordering::Relaxed),
+            MIC_MUTE => crate::mic::MUTE_MIC.load(std::sync::atomic::Ordering::Relaxed),
+            _ => STATE.get().1,
+        };
         let sw = RECT { left: rc.right - px(48.0), top: cy - px(9.0), right: rc.right - px(16.0), bottom: cy + px(9.0) };
         round_rect(hdc, sw, px(18.0), if on { ORANGE } else { LINE });
         let k = px(14.0);

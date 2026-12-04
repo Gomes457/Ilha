@@ -131,7 +131,7 @@ fn app_sessions(app: &str) -> Vec<ISimpleAudioVolume> {
 /// Spotifast plays through its own Spotify Connect device: its slider follows the Spotify volume,
 /// not Windows' per-app mixer, so the notch drives that one.
 fn connect_volume(app: &str) -> bool {
-    app.to_ascii_lowercase().contains("spotifast") && crate::spotify::is_connected()
+    app.to_ascii_lowercase().contains("spotif") && crate::spotify::is_connected()
 }
 
 thread_local! {

@@ -4,6 +4,11 @@ mod comp;
 mod hud;
 mod menu;
 mod media;
+mod mic;
+mod clip;
+mod focus;
+mod notif;
+mod popups;
 mod monitor;
 mod ocr;
 mod shelf;
@@ -45,6 +50,10 @@ const WM_SPOTIFY: u32 = WM_APP + 4;
 const WM_OCR: u32 = WM_APP + 5;
 /// Spotify play/add finished: WPARAM = spotify::Control as usize * 2 + (1 if it was an add).
 const WM_CONTROL: u32 = WM_APP + 6;
+/// "Música no microfone" toggled: WPARAM 0 = no VB-CABLE, 1 = on, 2 = off.
+const WM_MIC: u32 = WM_APP + 7;
+/// A Windows notification arrived (text in notif::LAST).
+const WM_NOTIF: u32 = WM_APP + 8;
 const HOTKEY_OCR: i32 = 1;
 /// HUD kind for a short message (`App::toast`), after hud::KIND_VOLUME / KIND_BRIGHTNESS.
 const KIND_TOAST: usize = 2;
@@ -218,6 +227,8 @@ enum Icon {
     Muted,
     Tasks,
     Monitor,
+    Clip,
+    Focus,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -227,11 +238,24 @@ enum Page {
     Queue,
     Shelf,
     Monitor,
+    Clip,
+    Focus,
 }
 
 /// Pages in order. The open notch shows only the current page's icon in its top-right corner:
 /// the wheel over it (or a click) moves to the next page, so titles keep the whole width.
-const PAGES: [Page; 5] = [Page::Home, Page::Tasks, Page::Queue, Page::Shelf, Page::Monitor];
+const PAGES: [Page; 7] = [Page::Home, Page::Tasks, Page::Focus, Page::Queue, Page::Clip, Page::Shelf, Page::Monitor];
+const CLIP_TOP: f32 = 44.0;
+const CLIP_ROW: f32 = 26.0;
+const CLIP_ROWS: usize = 5;
+const FOCUS_GO: D2D_RECT_F = D2D_RECT_F { left: MUSIC_X1 - PAD - 184.0, top: 52.0, right: MUSIC_X1 - PAD - 96.0, bottom: 80.0 };
+const FOCUS_RESET: D2D_RECT_F = D2D_RECT_F { left: MUSIC_X1 - PAD - 88.0, top: 52.0, right: MUSIC_X1 - PAD, bottom: 80.0 };
+
+/// Clipboard history entry under a point, for a list scrolled by `scroll`.
+fn clip_at(y: f32, len: usize, scroll: usize) -> Option<usize> {
+    let i = ((y - CLIP_TOP) / CLIP_ROW).floor();
+    (y >= CLIP_TOP && i >= 0.0 && (i as usize) < CLIP_ROWS && scroll + (i as usize) < len).then(|| scroll + i as usize)
+}
 const TAB_Y: f32 = 22.0;
 /// Page switch centre, this far left of the open notch's right edge.
 const SWITCH_DX: f32 = 24.0;
@@ -464,6 +488,9 @@ struct App {
     hud_until: Option<Instant>,
     brightness_seen: bool,
     tasks: Vec<tasks::Task>,
+    clips: Vec<String>,
+    clip_scroll: usize,
+    focus: focus::Focus,
     /// Text of the task being typed (the notch has keyboard focus meanwhile).
     editing: Option<String>,
     /// Page whose field is being typed in (Tasks or Queue).
@@ -481,7 +508,10 @@ struct App {
     covers: std::collections::HashMap<String, ID2D1Bitmap>,
     /// The list's scroll bar is being dragged.
     list_drag: bool,
-    toast: &'static str,
+    toast: String,
+    /// App logo shown in the toast (notifications only).
+    toast_icon: Option<ID2D1Bitmap>,
+    popups: popups::Watch,
     /// Water reminder: showing now, when it hides by itself, when the next one is due, cups today.
     water: bool,
     water_until: Option<Instant>,
@@ -729,6 +759,9 @@ impl App {
             hud_until: None,
             brightness_seen: false,
             tasks: tasks::load(),
+            clips: clip::load(),
+            clip_scroll: 0,
+            focus: focus::Focus::load(),
             editing: None,
             edit_page: Page::Tasks,
             show_playlist: true,
@@ -738,7 +771,9 @@ impl App {
             queue_scroll: 0,
             covers: std::collections::HashMap::new(),
             list_drag: false,
-            toast: "",
+            toast: String::new(),
+            toast_icon: None,
+            popups: popups::Watch::default(),
             water: false,
             water_until: None,
             water_due: Instant::now() + WATER_EVERY,
@@ -935,6 +970,20 @@ impl App {
                 self.fill(&r(-0.12, 0.45, 0.12, 0.72, 0.08), c);
                 self.fill(&r(-0.48, 0.72, 0.48, 0.92, 0.08), c);
             },
+            Icon::Clip => unsafe {
+                // A clipboard: board outline, the clip on top and two lines of text.
+                self.rt.DrawRoundedRectangle(&r(-0.75, -0.7, 0.75, 0.95, 0.15), &self.brush, 0.22 * s, None);
+                self.fill(&r(-0.35, -0.95, 0.35, -0.5, 0.12), c);
+                self.fill(&r(-0.4, -0.12, 0.4, 0.08, 0.08), c);
+                self.fill(&r(-0.4, 0.3, 0.2, 0.5, 0.08), c);
+            },
+            Icon::Focus => unsafe {
+                // A target: ring and a centre dot.
+                let ring = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 0.8 * s, radiusY: 0.8 * s };
+                self.rt.DrawEllipse(&ring, &self.brush, 0.24 * s, None);
+                let dot = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 0.32 * s, radiusY: 0.32 * s };
+                self.rt.FillEllipse(&dot, &self.brush);
+            },
             Icon::Clock => unsafe {
                 let ring = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: 0.82 * s, radiusY: 0.82 * s };
                 self.rt.DrawEllipse(&ring, &self.brush, 0.26 * s, None);
@@ -967,6 +1016,8 @@ impl App {
                 let top = QUEUE_TOP;
                 (top + rows * QUEUE_ROW + 8.0).max(HOME_H)
             }
+            Page::Clip => (CLIP_TOP + self.clips.len().clamp(1, CLIP_ROWS) as f32 * CLIP_ROW + 10.0).max(HOME_H),
+            Page::Focus => HOME_H,
             Page::Shelf => {
                 let rows = self.shelf.len().min(shelf::MAX_VISIBLE).div_ceil(shelf::COLS) as f32;
                 (shelf::GRID_Y + rows * shelf::ROW_H + 10.0).max(HOME_H)
@@ -980,8 +1031,8 @@ impl App {
             return WATER_W;
         }
         match self.page {
-            Page::Home | Page::Monitor | Page::Tasks | Page::Queue => MUSIC_W,
-            Page::Shelf => OPEN_W,
+            Page::Home | Page::Monitor | Page::Tasks | Page::Queue | Page::Focus => MUSIC_W,
+            Page::Shelf | Page::Clip => OPEN_W,
         }
     }
 
@@ -1268,6 +1319,8 @@ impl App {
             Page::Queue => self.shifted(0.0, body_dy, || self.draw_queue(p, m, a * k * body_a)),
             Page::Shelf => self.shifted(0.0, body_dy, || self.draw_shelf(p, a * k * body_a)),
             Page::Monitor => self.shifted(0.0, body_dy, || self.draw_monitor(p, a * k * body_a)),
+            Page::Clip => self.shifted(0.0, body_dy, || self.draw_clips(p, a * k * body_a)),
+            Page::Focus => self.shifted(0.0, body_dy, || self.draw_focus(p, a * k * body_a)),
         });
         self.draw_mascot(p.right - MASCOT_DX, TAB_Y - 1.0, 10.0, m.playing, a);
         // Page switch: the current page's icon, and a dot per page under it.
@@ -1279,6 +1332,8 @@ impl App {
             Page::Queue => Icon::Queue,
             Page::Shelf => Icon::Folder,
             Page::Monitor => Icon::Monitor,
+            Page::Clip => Icon::Clip,
+            Page::Focus => Icon::Focus,
         };
         let hot = self.cursor.is_some_and(|(cx, cy)| switch_at(cx, cy, p.right));
         if hot {
@@ -1298,11 +1353,11 @@ impl App {
         if self.hud_kind == KIND_TOAST && self.hud_t > 0.0 {
             // Messages also show over the open notch, as a pill at the bottom.
             let k = smooth(self.hud_t.clamp(0.0, 1.0)) * a;
-            let w = self.text_width(self.toast, &self.fonts.label_center, 260.0) + 28.0;
+            let w = self.text_width(&self.toast, &self.fonts.label_center, 260.0) + 28.0;
             let cx = (p.left + p.right) / 2.0;
             let pill = rect(cx - w / 2.0, p.bottom - 34.0, cx + w / 2.0, p.bottom - 10.0);
             self.fill(&rounded(pill, 12.0), rgba(0.10, 0.10, 0.12, 0.96 * k));
-            self.text(self.toast, &self.fonts.label_center, pill, ink(TEXT_1 * k));
+            self.text(&self.toast, &self.fonts.label_center, pill, ink(TEXT_1 * k));
         }
         if self.drop_hover {
             unsafe {
@@ -1676,8 +1731,9 @@ impl App {
         let _ = self.render();
     }
 
-    fn show_toast(&mut self, msg: &'static str) {
-        self.toast = msg;
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = msg.into();
+        self.toast_icon = None;
         self.show_hud(KIND_TOAST, 1.0, false);
     }
 
@@ -1905,6 +1961,76 @@ impl App {
                 }
             }
         }
+    }
+
+    fn draw_clips(&self, p: &D2D_RECT_F, a: f32) {
+        let (x0, x1) = (p.left + PAD, p.right - PAD);
+        self.text("Copiados", &self.fonts.title, rect(x0, 10.0, x0 + 160.0, 34.0), ink(TEXT_1 * a));
+        if self.clips.is_empty() {
+            self.text("Copie um texto e ele aparece aqui.", &self.fonts.caption, rect(x0, CLIP_TOP + 4.0, x1, CLIP_TOP + 24.0), ink(TEXT_3 * a));
+            return;
+        }
+        self.text("Limpar", &self.fonts.label_center, CLEAR, ink(TEXT_2 * a));
+        let hovered = self.cursor.and_then(|(_, y)| clip_at(y, self.clips.len(), self.clip_scroll));
+        for (i, c) in self.clips.iter().enumerate().skip(self.clip_scroll).take(CLIP_ROWS) {
+            let y = CLIP_TOP + (i - self.clip_scroll) as f32 * CLIP_ROW;
+            if hovered == Some(i) {
+                self.fill(&rounded(rect(x0 - 6.0, y + 1.0, x1 + 6.0, y + CLIP_ROW - 1.0), 8.0), ink(0.08 * a));
+            }
+            let line: String = c.split_whitespace().take(40).collect::<Vec<_>>().join(" ").chars().take(160).collect();
+            self.text(&line, &self.fonts.body, rect(x0, y, x1, y + CLIP_ROW), ink(TEXT_1 * a));
+        }
+        if self.clips.len() > CLIP_ROWS {
+            let info = format!("{} de {}", (self.clip_scroll + CLIP_ROWS).min(self.clips.len()), self.clips.len());
+            self.text(&info, &self.fonts.caption_end, rect(x0 + 90.0, 10.0, CLEAR.left - 10.0, 34.0), ink(TEXT_3 * a));
+        }
+    }
+
+    fn click_clips(&mut self, x: f32, y: f32) {
+        if inside(&CLEAR, x, y) && !self.clips.is_empty() {
+            self.clips.clear();
+            self.clip_scroll = 0;
+            clip::save(&self.clips);
+        } else if let Some(i) = clip_at(y, self.clips.len(), self.clip_scroll) {
+            let text = self.clips[i].clone();
+            let ok = unsafe { ocr::copy(&text) };
+            self.show_toast(if ok { "Copiado: cole com Ctrl+V" } else { "Não deu para copiar" });
+        }
+        self.sync_timer();
+        let _ = self.render();
+    }
+
+    fn draw_focus(&self, p: &D2D_RECT_F, a: f32) {
+        let (x0, x1) = (p.left + PAD, p.right - PAD);
+        let now = Instant::now();
+        self.text("Foco", &self.fonts.title, rect(x0, 10.0, x0 + 80.0, 34.0), ink(TEXT_1 * a));
+        let done = match self.focus.today {
+            1 => "1 sessão hoje".to_string(),
+            n => format!("{n} sessões hoje"),
+        };
+        self.text(&done, &self.fonts.caption_end, rect(x0 + 60.0, 10.0, p.right - HEADER_END, 34.0), ink(TEXT_3 * a));
+        let left = self.focus.remaining(now).as_secs();
+        self.text(&format!("{:02}:{:02}", left / 60, left % 60), &self.fonts.title_big, rect(x0, 40.0, FOCUS_GO.left - 8.0, 84.0), ink(TEXT_1 * a));
+        self.text(self.focus.label(), &self.fonts.body, rect(x0, 84.0, FOCUS_GO.left, 102.0), ink(TEXT_2 * a));
+        let f = self.focus.progress(now).clamp(0.0, 1.0);
+        self.fill(&rounded(rect(x0, 108.0, x1, 111.0), 1.5), ink(0.12 * a));
+        if f > 0.0 {
+            self.fill(&rounded(rect(x0, 108.0, x0 + (x1 - x0) * f, 111.0), 1.5), brand(0.5, a));
+        }
+        let hot = |r: &D2D_RECT_F| self.cursor.is_some_and(|(cx, cy)| inside(r, cx, cy));
+        self.fill(&rounded(FOCUS_GO, 14.0), brand(if hot(&FOCUS_GO) { 0.65 } else { 0.5 }, a));
+        self.text(if self.focus.running() { "Pausar" } else { "Iniciar" }, &self.fonts.display_center, FOCUS_GO, ink(a));
+        self.fill(&rounded(FOCUS_RESET, 14.0), ink(if hot(&FOCUS_RESET) { 0.16 } else { 0.1 } * a));
+        self.text("Reiniciar", &self.fonts.label_center, FOCUS_RESET, ink(TEXT_1 * a));
+    }
+
+    fn click_focus(&mut self, x: f32, y: f32) {
+        if inside(&FOCUS_GO, x, y) {
+            self.focus.toggle(Instant::now());
+        } else if inside(&FOCUS_RESET, x, y) {
+            self.focus.reset();
+        }
+        let _ = self.render();
     }
 
     fn draw_tasks(&self, p: &D2D_RECT_F, a: f32) {
@@ -2186,8 +2312,14 @@ impl App {
 
     fn draw_hud(&self, p: &D2D_RECT_F, a: f32) {
         if self.hud_kind == KIND_TOAST {
-            self.disc(p.left + 18.0, p.bottom / 2.0, 4.0, brand(0.5, a));
-            return self.text(self.toast, &self.fonts.label_center, rect(p.left + 26.0, 0.0, p.right - 14.0, p.bottom), ink(TEXT_1 * a));
+            match &self.toast_icon {
+                Some(bmp) => unsafe {
+                    let cy = p.bottom / 2.0;
+                    self.rt.DrawBitmap(bmp, Some(&rect(p.left + 10.0, cy - 8.0, p.left + 26.0, cy + 8.0)), a, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                },
+                None => self.disc(p.left + 18.0, p.bottom / 2.0, 4.0, brand(0.5, a)),
+            }
+            return self.text(&self.toast, &self.fonts.label_center, rect(p.left + 26.0, 0.0, p.right - 14.0, p.bottom), ink(TEXT_1 * a));
         }
         let glyph = match (self.hud_kind, self.hud_muted) {
             (hud::KIND_BRIGHTNESS, _) => "\u{E706}",
@@ -2429,6 +2561,10 @@ impl App {
                     self.step_page(1);
                 } else if self.page == Page::Tasks {
                     self.click_tasks(x, y);
+                } else if self.page == Page::Clip {
+                    self.click_clips(x, y);
+                } else if self.page == Page::Focus {
+                    self.click_focus(x, y);
                 } else if self.page == Page::Queue {
                     self.click_queue(x, y);
                 } else if self.page == Page::Shelf {
@@ -2534,6 +2670,28 @@ impl App {
                 self.queue_scroll = (self.queue_scroll as i32 - notches).clamp(0, max) as usize;
                 let _ = self.render();
             }
+            WM_MOUSEWHEEL if self.t > 0.9 && self.page == Page::Clip => {
+                let notches = ((wp.0 >> 16) as u16 as i16) as i32 / 120;
+                let max = self.clips.len().saturating_sub(CLIP_ROWS) as i32;
+                self.clip_scroll = (self.clip_scroll as i32 - notches).clamp(0, max) as usize;
+                let _ = self.render();
+            }
+            WM_CLIPBOARDUPDATE => {
+                if !clip::excluded() {
+                    if let Some(text) = menu::clipboard_text(self.hwnd) {
+                        if clip::push(&mut self.clips, text) {
+                            self.clip_scroll = 0;
+                            clip::save(&self.clips);
+                            let _ = self.render();
+                        }
+                    }
+                }
+            }
+            WM_NOTIF => {
+                let (text, logo) = notif::LAST.lock().unwrap().clone();
+                self.show_toast(text);
+                self.toast_icon = logo.and_then(|b| unsafe { self.decode_art(&b).ok() });
+            }
             // Wheel anywhere else on the notch: master volume, 2% per notch (the HUD shows the level).
             WM_MOUSEWHEEL if self.cursor.is_some() => {
                 let notches = ((wp.0 >> 16) as u16 as i16) as f32 / 120.0;
@@ -2587,6 +2745,12 @@ impl App {
             WM_KILLFOCUS if self.editing.is_some() => self.finish_edit(true),
             WM_TIMER if wp.0 == TIMER_SLOW => {
                 let now = Instant::now();
+                if let Some(msg) = self.focus.tick(now, &focus::today()) {
+                    self.show_toast(msg);
+                }
+                if let Some(msg) = self.popups.poll().pop() {
+                    self.show_toast(msg);
+                }
                 if self.water {
                     if self.water_until.is_some_and(|u| now >= u) && !self.hover {
                         self.end_water(WATER_SNOOZE);
@@ -2611,6 +2775,7 @@ impl App {
                 }
             }
             WM_MEDIA => {
+                mic::set_player(&self.media.lock().unwrap().app.clone());
                 let len = self.queue_list().0.len();
                 self.queue_scroll = self.queue_scroll.min(len.saturating_sub(QUEUE_ROWS));
                 self.tick();
@@ -2619,6 +2784,11 @@ impl App {
             }
             WM_HOTKEY if wp.0 == HOTKEY_OCR as usize => unsafe { ocr::start(self.hwnd, WM_OCR) },
             WM_OCR => self.show_toast(if wp.0 == 1 { "Texto copiado" } else { "Nenhum texto encontrado" }),
+            WM_MIC => self.show_toast(match wp.0 {
+                0 => "Instale o VB-CABLE para usar",
+                1 => "Música no microfone: use CABLE Output",
+                _ => "Música no microfone desligada",
+            }),
             WM_CONTROL => {
                 let msg = match (wp.0 / 4, wp.0 % 4) {
                     (0, 1) => "Adicionada à fila",
@@ -2689,6 +2859,19 @@ unsafe fn tray_command(hwnd: HWND) {
         menu::QUIT => PostQuitMessage(0),
         menu::STARTUP => menu::set_startup(!menu::startup_enabled()),
         menu::OCR => ocr::start(hwnd, WM_OCR),
+        menu::MIC => {
+            let on = !mic::ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+            mic::set_enabled(on);
+            let msg = match (on, mic::cable_installed()) {
+                (true, false) => 0,
+                (true, true) => 1,
+                _ => 2,
+            };
+            let _ = PostMessageW(Some(hwnd), WM_MIC, WPARAM(msg), LPARAM(0));
+        }
+        menu::MIC_MUTE => mic::set_mute_mic(!mic::MUTE_MIC.load(std::sync::atomic::Ordering::Relaxed)),
+        menu::MIC_GAIN => mic::next_gain(),
+        f if (menu::FILTER_BASE..menu::FILTER_BASE + mic::FILTERS.len() as u32).contains(&f) => mic::set_filter(f - menu::FILTER_BASE),
         menu::SPOTIFY_DISCONNECT => {
             spotify::disconnect();
             let _ = PostMessageW(Some(hwnd), WM_SPOTIFY, WPARAM(0), LPARAM(0));
@@ -2818,6 +3001,8 @@ fn main() -> Result<()> {
         let mut app = App::new(hwnd, shared, remote)?;
         app.shelf = shelf::load();
         weather::spawn(app.weather.clone());
+        mic::load();
+        mic::start();
         app.shelf_changed();
         APP.with(|c| *c.borrow_mut() = Some(app));
         let _ = shelf::register(hwnd, |ev| {
@@ -2834,6 +3019,8 @@ fn main() -> Result<()> {
         SetTimer(Some(hwnd), TIMER_SLOW, 1000, None);
         // Win+Shift+T, like PowerToys' Text Extractor; if another app owns it, the tray menu still works.
         let _ = RegisterHotKey(Some(hwnd), HOTKEY_OCR, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, 'T' as u32);
+        let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
+        notif::spawn(hwnd, WM_NOTIF);
         let _volume = hud::watch_volume(hwnd, WM_HUD);
         hud::watch_brightness(hwnd);
         let _hook = _volume.as_ref().ok().map(hud::take_volume_keys);
